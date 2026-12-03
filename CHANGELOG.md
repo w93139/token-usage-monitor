@@ -2,6 +2,12 @@
 
 All notable changes to Token监测 are documented here.
 
+## [1.7.9] - 2026-12-03
+
+- Share one Codex collector across MCP sessions using the same monitor directory, with automatic failover and cross-session manual refresh.
+- Check for committed task and rollout changes before reading details. Refresh history when expanded and let the API receiver sleep until a request arrives.
+- Use the blue quota-ring application icon.
+
 ## [1.7.8] - 2026-11-22
 
 - Distinguish an initial quota read, a disconnected account with or without cached limits, task event timestamps and local checks. After compression, wait for measured usage.

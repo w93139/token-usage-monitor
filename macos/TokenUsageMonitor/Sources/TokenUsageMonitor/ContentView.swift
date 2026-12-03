@@ -143,7 +143,12 @@ struct MonitorPanel: View {
                     historyChart
                 }
             }
-            .onChange(of: showsUsageDetails) { _ in hoveredDate = nil }
+            .onAppear { monitor.setUsageDetails(panel, expanded: showsUsageDetails) }
+            .onChange(of: showsUsageDetails) { expanded in
+                hoveredDate = nil
+                monitor.setUsageDetails(panel, expanded: expanded)
+            }
+            .onDisappear { monitor.setUsageDetails(panel, expanded: false) }
             .padding(12).glassCard()
 
             if monitor.snapshot.availableResetCreditCount() > 0 {
@@ -338,13 +343,12 @@ struct MonitorPanel: View {
                 .disabled(monitor.isRefreshingTasks)
                 .help("立即重新读取任务、上下文和本地 API 记录")
             }
-            TimelineView(.periodic(from: .now, by: 1)) { tick in
+            Group {
                 if let error = monitor.taskReadError {
                     Text(error).font(.caption2).foregroundStyle(.orange)
                 } else if let time = monitor.tasksReadAt {
                     HStack(spacing: 3) {
-                        Text(tick.date.timeIntervalSince(time) > 20 ? "数据可能过期 · 读取于" : "读取于")
-                        Text(time, style: .relative)
+                        Text("最近读取 · " + time.formatted(date: .omitted, time: .standard))
                         Spacer()
                         Text("每 5 秒尝试更新")
                     }.font(.caption2).foregroundStyle(.secondary)

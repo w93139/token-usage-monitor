@@ -194,14 +194,15 @@ struct ContextSnapshot: Decodable, Equatable {
 }
 
 struct TaskUsageRecord: Codable, Identifiable, Equatable {
-    static let historyQuery = """
+    static func historyQuery(withRolloutPath: Bool = false) -> String {
+        """
         SELECT id,
                SUBSTR(COALESCE(NULLIF(TRIM(name), ''), '未命名任务 ' || SUBSTR(id, 1, 8)), 1, 280) AS title,
                tokens_used AS tokens,
                created_at AS createdAt,
                updated_at AS updatedAt,
                NULLIF(model, '') AS model,
-               archived
+               archived, \(withRolloutPath ? "rollout_path" : "NULL")
         FROM threads
         WHERE tokens_used > 0
           AND thread_source = 'user'
@@ -209,7 +210,8 @@ struct TaskUsageRecord: Codable, Identifiable, Equatable {
           AND id NOT IN (SELECT child_thread_id FROM thread_spawn_edges)
         ORDER BY updated_at DESC, id ASC
         LIMIT 100;
-    """
+        """
+    }
 
     var id: String
     var title: String

@@ -43,8 +43,8 @@ struct PanelRefreshChecks {
         func usage(_ tokens: Int, input: Int? = nil) -> String {
             #"{"timestamp":"2026-10-23T00:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":1000,"last_token_usage":{"input_tokens":\#(input ?? tokens),"output_tokens":0,"total_tokens":\#(tokens)}}}}"#
         }
-        func waitFor(_ message: String, _ ready: () -> Bool) {
-            let deadline = Date().addingTimeInterval(4.9)
+        func waitFor(_ message: String, timeout: TimeInterval = 4.9, _ ready: () -> Bool) {
+            let deadline = Date().addingTimeInterval(timeout)
             while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.015)) }
             precondition(ready(), message)
         }
@@ -90,11 +90,9 @@ struct PanelRefreshChecks {
         precondition(store.taskRecords.first?.tokens == 901 && store.contextSnapshot?.tokens == nil)
         let changedWrite = try cacheTime()
         try write("b", [reset, usage(33, input: 0)])
-        store.refreshTasks()
-        waitFor("Estimate is unknown") { store.contextSnapshot?.error == "context_estimated" }
+        waitFor("Log-only estimate observed by the automatic timer", timeout: 6.5) { store.contextSnapshot?.error == "context_estimated" }
         try write("b", [reset, usage(33, input: 0), usage(42)])
-        store.refreshTasks()
-        waitFor("Measured post-compaction report is used") { store.contextSnapshot?.tokens == 42 }
+        waitFor("Log-only measured update observed by the automatic timer", timeout: 6.5) { store.contextSnapshot?.tokens == 42 }
         let finalWrite = try cacheTime()
         precondition(finalWrite == changedWrite, "Unchanged task rows must not rewrite cache")
         store.setPanel(.menuPopover, visible: false)
@@ -112,6 +110,12 @@ struct PanelRefreshChecks {
         try Data().write(to: quotaFlag)
         store.refresh()
         waitFor("Valid quota restores live state") { !store.isRefreshing && store.quotaIsCurrent }
+        precondition(store.snapshot.account == nil, "Collapsed history never requested")
+        store.setPanel(.mainWindow, visible: true)
+        store.setUsageDetails(.mainWindow, expanded: true)
+        waitFor("Expanding loads account history") { store.snapshot.account?.lifetimeTokens == 99 }
+        store.setUsageDetails(.mainWindow, expanded: false)
+        store.setPanel(.mainWindow, visible: false)
         let quotaTimestamp = store.snapshot.capturedAt
         try FileManager.default.removeItem(at: quotaFlag)
         store.refresh()

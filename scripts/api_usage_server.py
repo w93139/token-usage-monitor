@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import signal
-import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -95,11 +94,12 @@ def main() -> None:
     server = UsageHTTPServer(("127.0.0.1", args.port), UsageStore())
 
     def stop(_signum: int, _frame: object) -> None:
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    server.serve_forever(poll_interval=0.5)
+    with server:
+        server.serve_forever(poll_interval=None)
 
 
 if __name__ == "__main__":

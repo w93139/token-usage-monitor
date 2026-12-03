@@ -86,62 +86,83 @@ def read_snapshot(thread_id: str, codex_home: Path | None = None,
             handle.seek(0, 2)
             size = handle.tell()
             start = max(0, size - max_tail_bytes)
-            # A bounded tail can begin exactly at a complete event. Discard only
-            # a partial first line; dropping a complete usage/reset event would
-            # incorrectly hide the newest observable context state.
-            partial_first_line = False
+            if size:
+                handle.seek(size - 1)
+                if handle.read(1) != b"\n":
+                    return unknown("rollout_incomplete")
+            # Start at EOF. A fresh usage or compaction record normally fits in the
+            # first block, even when the transcript itself is many megabytes.
+            end = max(0, size - 1)
+            fragments = []
+            while end > start:
+                left = max(start, end - 16 * 1024)
+                handle.seek(left)
+                parts = handle.read(end - left).split(b"\n")
+                if len(parts) == 1:
+                    fragments.append(parts[0])
+                    end = left
+                    continue
+                parts[-1] += b"".join(reversed(fragments))
+                fragments = [parts[0]]
+                for line in reversed(parts[1:]):
+                    value = parse_line(line, result)
+                    if value is not None:
+                        return value
+                end = left
             if start:
                 handle.seek(start - 1)
-                partial_first_line = handle.read(1) != b"\n"
-            handle.seek(start)
-            data = handle.read(min(max_tail_bytes, size - start))
+            if size and (not start or handle.read(1) == b"\n"):
+                value = parse_line(b"".join(reversed(fragments)), result)
+                if value is not None:
+                    return value
     except (OSError, ValueError):
         return unknown("rollout_unavailable")
-    if data and not data.endswith(b"\n"):
-        return unknown("rollout_incomplete")
-    lines = data.splitlines()
-    if partial_first_line:
-        lines = lines[1:]
-    for line in reversed(lines):
-        try:
-            event = json.loads(line)
-        except (ValueError, UnicodeDecodeError):
-            return unknown("rollout_invalid")
-        if not isinstance(event, dict):
-            continue
-        payload = event.get("payload")
-        kind = event.get("type")
-        payload_type = payload.get("type") if isinstance(payload, dict) else None
-        if kind == "compacted" or (kind == "event_msg" and payload_type in RESET_TYPES):
-            result["capturedAt"] = event_time(event.get("timestamp"))
-            return unknown("context_reset")
-        if kind != "event_msg" or payload_type != "token_count":
-            continue
-        result["capturedAt"] = event_time(event.get("timestamp"))
-        info = payload.get("info")
-        if not isinstance(info, dict) or not isinstance(info.get("last_token_usage"), dict):
-            return unknown("usage_unavailable")
-        last = info["last_token_usage"]
-        tokens = counter(last.get("total_tokens"))
-        if tokens is None and "total_tokens" not in last:
-            inp, out = counter(last.get("input_tokens")), counter(last.get("output_tokens"))
-            if inp is not None and out is not None:
-                tokens = counter(inp + out)
-        window = counter(info.get("model_context_window"))
-        if tokens is None or window is None or window == 0:
-            return unknown("incomplete_usage")
-        # Codex can emit a synthetic post-compaction estimate with zero input
-        # and output but a positive total. It is not a measured last call.
-        # Keep legacy token_count-only clients compatible while refusing to
-        # label internally inconsistent counters as an exact usage snapshot.
-        inp, out = counter(last.get("input_tokens")), counter(last.get("output_tokens"))
-        if inp is not None and out is not None and tokens != inp + out:
-            return unknown("context_estimated")
-        if result["capturedAt"] is None:
-            return unknown("invalid_timestamp")
-        result.update(tokens=tokens, window=window)
-        return result
     return unknown("usage_not_in_tail" if start else "usage_not_found")
+
+
+def parse_line(line: bytes, result: dict) -> dict | None:
+    def unknown(reason: str) -> dict:
+        result["error"] = reason
+        return result
+
+    try:
+        event = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return unknown("rollout_invalid")
+    if not isinstance(event, dict):
+        return None
+    payload = event.get("payload")
+    kind = event.get("type")
+    payload_type = payload.get("type") if isinstance(payload, dict) else None
+    if kind == "compacted" or (kind == "event_msg" and payload_type in RESET_TYPES):
+        result["capturedAt"] = event_time(event.get("timestamp"))
+        return unknown("context_reset")
+    if kind != "event_msg" or payload_type != "token_count":
+        return None
+    result["capturedAt"] = event_time(event.get("timestamp"))
+    info = payload.get("info")
+    if not isinstance(info, dict) or not isinstance(info.get("last_token_usage"), dict):
+        return unknown("usage_unavailable")
+    last = info["last_token_usage"]
+    tokens = counter(last.get("total_tokens"))
+    if tokens is None and "total_tokens" not in last:
+        inp, out = counter(last.get("input_tokens")), counter(last.get("output_tokens"))
+        if inp is not None and out is not None:
+            tokens = counter(inp + out)
+    window = counter(info.get("model_context_window"))
+    if tokens is None or window is None or window == 0:
+        return unknown("incomplete_usage")
+    # Codex can emit a synthetic post-compaction estimate with zero input
+    # and output but a positive total. It is not a measured last call.
+    # Keep legacy token_count-only clients compatible while refusing to
+    # label internally inconsistent counters as an exact usage snapshot.
+    inp, out = counter(last.get("input_tokens")), counter(last.get("output_tokens"))
+    if inp is not None and out is not None and tokens != inp + out:
+        return unknown("context_estimated")
+    if result["capturedAt"] is None:
+        return unknown("invalid_timestamp")
+    result.update(tokens=tokens, window=window)
+    return result
 
 
 def main() -> None:

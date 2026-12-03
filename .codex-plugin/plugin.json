@@ -1,6 +1,6 @@
 {
   "name": "token-usage-monitor",
-  "version": "0.1.0+codex.20261122045337",
+  "version": "0.1.0+codex.20261203143000",
   "description": "Track Codex tasks, API token usage, and rate-limit resets locally in real time.",
   "author": {
     "name": "w93139"
@@ -23,7 +23,9 @@
       "Summarize my token usage for the last 7 days.",
       "Check whether I received an extra rate-limit reset."
     ],
-    "brandColor": "#10A37F"
+    "brandColor": "#142E62",
+    "logo": "./macos/TokenUsageMonitor/Assets/AppIcon-master.png",
+    "composerIcon": "./macos/TokenUsageMonitor/Assets/AppIcon-master.png"
   },
   "mcpServers": "./.mcp.json"
 }

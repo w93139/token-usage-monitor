@@ -107,6 +107,7 @@ class CollectorRecoveryTests(unittest.TestCase):
         self.request_results({}, RuntimeError('unavailable'))
         self.monitor._rate_limit_failures = 2
         client = self.monitor.client
+        client.process.poll.return_value = None
         with patch.object(self.monitor._stop, 'wait', side_effect=lambda _: self.monitor._stop.set()):
             self.monitor._run()
         client.close.assert_called_once_with()

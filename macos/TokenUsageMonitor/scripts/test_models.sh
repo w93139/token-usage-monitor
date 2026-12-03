@@ -25,7 +25,7 @@ cat > "$app/Info.plist" <<'PLIST'
 PLIST
 src="$project_dir/Sources/TokenUsageMonitor"
 swiftc -sdk "$(xcrun --sdk macosx --show-sdk-path)" -parse-as-library \
-  "$src"/{MonitorStore,Models,AppServerClient,SubscriptionPreferences,SubscriptionModels}.swift \
+  "$src"/{MonitorStore,TaskDatabase,Models,AppServerClient,SubscriptionPreferences,SubscriptionModels}.swift \
   "$project_dir/Tests/PanelRefreshChecks.swift" -o "$app/MacOS/PanelChecks"
 cat > "$test_dir/codex-fixture" <<'PYTHON'
 #!/usr/bin/env python3

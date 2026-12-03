@@ -6,11 +6,14 @@ Only usage metadata is persisted. Prompt and response text are never requested o
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import math
 import os
 import platform
 import queue
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -74,7 +77,10 @@ class UsageStore:
         self.db_path = self.data_dir / "usage.sqlite3"
         self.log_path = self.data_dir / "monitor.log"
         self._lock = threading.RLock()
-        self._init_db()
+        # Serialize the initial switch to WAL when several MCP sessions start together.
+        with (self.data_dir / "schema.lock").open("ab") as schema_lock:
+            fcntl.flock(schema_lock, fcntl.LOCK_EX)
+            self._init_db()
         for path in (self.db_path, self.log_path):
             if path.exists():
                 try:
@@ -577,6 +583,7 @@ class AppServerClient:
         self.store = store
         self.on_notification = on_notification
         self.process: subprocess.Popen[str] | None = None
+        self.on_disconnect: Callable[[], None] | None = None
         self._reader: threading.Thread | None = None
         self._pending: dict[int, queue.Queue[dict[str, Any]]] = {}
         self._pending_lock = threading.Lock()
@@ -644,6 +651,15 @@ class AppServerClient:
                     self._respond_unknown_request(message)
             elif message.get("method"):
                 self.on_notification(message)
+        if self.process is process:
+            with self._pending_lock:
+                for waiter in self._pending.values():
+                    try:
+                        waiter.put_nowait({"error": {"message": "app-server connection closed"}})
+                    except queue.Full:
+                        pass
+            if self.mode and self.on_disconnect:
+                self.on_disconnect()
 
     def _respond_unknown_request(self, message: dict[str, Any]) -> None:
         self._send({"id": message["id"], "error": {"code": -32601, "message": "Client method not supported"}})
@@ -709,40 +725,82 @@ class UsageMonitor:
         self.poll_interval = max(15, self.poll_interval)
         self.client: AppServerClient | None = None
         self._stop = threading.Event()
-        self._refresh = threading.Event()
-        self._refresh_done = threading.Event()
+        self._wake_path = self.store.data_dir / "collector.wake"
+        self._wake_fd: int | None = None
         self._thread: threading.Thread | None = None
         self.last_refresh: int | None = None
         self.last_error: str | None = None
         self._rate_limit_failures = 0
+        self._last_history_read = float("-inf")
         if autostart:
             self.start()
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             return
-        self._thread = threading.Thread(target=self._run, name="token-usage-collector", daemon=True)
+        self._thread = threading.Thread(target=self._elect, name="token-usage-collector", daemon=True)
         self._thread.start()
+
+    def _elect(self) -> None:
+        # The kernel releases this lock on exit, including SIGKILL. Followers
+        # sleep in flock without polling or starting a Codex connection.
+        with (self.store.data_dir / "collector.lock").open("ab") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if self._stop.is_set():
+                return
+            try:
+                os.mkfifo(self._wake_path, 0o600)
+            except FileExistsError:
+                pass
+            fd = os.open(self._wake_path, os.O_RDWR | os.O_NONBLOCK)
+            self._wake_fd = fd
+            try:
+                self.store.set_state("collector.mode", "")
+                self._run()
+            finally:
+                if self.client:
+                    self.client.close()
+                    self.client = None
+                self.store.set_state("collector.mode", "")
+                self._wake_fd = None
+                os.close(fd)
+
+    def _wake_collector(self) -> None:
+        try:
+            fd = os.open(self._wake_path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENXIO):
+                return  # A new owner always collects before waiting.
+            raise
+        try:
+            try:
+                os.write(fd, b"x")
+            except (BlockingIOError, BrokenPipeError):
+                pass  # A wake is queued, or the next owner will read the ticket.
+        finally:
+            os.close(fd)
 
     def _connect(self) -> None:
         if self.client:
             self.client.close()
         self.client = AppServerClient(self.store, self._on_notification)
+        self.client.on_disconnect = self._wake_collector
         self.client.start()
         self.store.add_event("collector_connected", f"Connected through {self.client.mode}")
 
     def _run(self) -> None:
         backoff = 5
         while not self._stop.is_set():
+            ticket = self.store.get_state("collector.request", "0")
             try:
-                if not self.client:
+                if not self.client or (self.client.process and self.client.process.poll() is not None):
                     self._connect()
-                self.collect_once()
+                manual = ticket != self.store.get_state("collector.completed", "0")
+                self.collect_once(read_history=manual or time.monotonic() - self._last_history_read >= 900)
+                self.store.set_state("collector.bridge", str(self.client.process.pid))
+                self.store.set_state("collector.mode", self.client.mode or "")
+                delay = self.poll_interval
                 backoff = 5
-                self._refresh_done.set()
-                self._refresh.wait(self.poll_interval)
-                self._refresh.clear()
-                self._refresh_done.clear()
             except Exception as exc:
                 self.last_error = str(exc)
                 self.store.set_state("collector.last_error", self.last_error)
@@ -750,9 +808,16 @@ class UsageMonitor:
                 if self.client:
                     self.client.close()
                     self.client = None
-                self._refresh_done.set()
-                self._stop.wait(backoff)
+                self.store.set_state("collector.mode", "")
+                delay = backoff
                 backoff = min(backoff * 2, 120)
+            self.store.set_state("collector.completed", ticket)
+            if self._stop.is_set():
+                break
+            if self._wake_fd is None:
+                self._stop.wait(delay)
+            elif select.select([self._wake_fd], [], [], delay)[0]:
+                os.read(self._wake_fd, 65536)
 
     def _on_notification(self, message: dict[str, Any]) -> None:
         method = message.get("method")
@@ -761,7 +826,7 @@ class UsageMonitor:
             self.store.save_thread_usage(params)
         elif method == "account/rateLimits/updated":
             self.store.add_event("rate_limits_changed", "Codex reported a rate-limit change", params)
-            self._refresh.set()
+            self._wake_collector()
 
     @staticmethod
     def _authentication_failure(exc: Exception) -> bool:
@@ -774,7 +839,7 @@ class UsageMonitor:
             "invalid_token", "refresh_token", "sign in", "sign-in", "login required",
         ))
 
-    def collect_once(self) -> None:
+    def collect_once(self, read_history: bool = True) -> None:
         if not self.client:
             raise RuntimeError("collector is not connected")
 
@@ -785,14 +850,16 @@ class UsageMonitor:
 
         usage_ok = False
         limits_ok = False
-        try:
-            usage = self.client.request("account/usage/read")
-            self.store.save_usage(usage)
-            usage_ok = True
-        except Exception as exc:
-            if self._authentication_failure(exc):
-                abort("Codex authentication expired or unavailable; reconnecting to refresh account access")
-            self.store.log("account usage unavailable; preserving previous account data")
+        if read_history:
+            try:
+                usage = self.client.request("account/usage/read")
+                self.store.save_usage(usage)
+                usage_ok = True
+                self._last_history_read = time.monotonic()
+            except Exception as exc:
+                if self._authentication_failure(exc):
+                    abort("Codex authentication expired or unavailable; reconnecting to refresh account access")
+                self.store.log("account usage unavailable; preserving previous account data")
         try:
             limits = self.client.request("account/rateLimits/read")
             if not self.store.flatten_rate_limits(limits):
@@ -808,12 +875,12 @@ class UsageMonitor:
             self.store.log("rate limits unavailable; preserving previous quota data")
             if self._rate_limit_failures >= 3:
                 abort("Codex quota refresh failed repeatedly; reconnecting (previous quota retained)")
-        if not usage_ok and not limits_ok:
+        if read_history and not usage_ok and not limits_ok:
             abort("Codex account usage and rate-limit endpoints are unavailable; reconnecting")
         self.last_refresh = _now()
         if not limits_ok:
-            self.last_error = "Codex account usage refreshed, but quota is unavailable; previous quota retained"
-        elif not usage_ok:
+            self.last_error = "Codex quota is unavailable; previous quota retained"
+        elif read_history and not usage_ok:
             self.last_error = "Codex quota refreshed, but account usage is unavailable"
         else:
             self.last_error = None
@@ -871,16 +938,17 @@ class UsageMonitor:
             self.store.add_event("extra_reset_granted", body, credits)
 
     def refresh_now(self, wait_seconds: int = 15) -> dict[str, Any]:
-        before = self.last_refresh
-        self._refresh_done.clear()
-        self._refresh.set()
-        if wait_seconds > 0:
-            deadline = time.monotonic() + min(wait_seconds, 30)
-            while time.monotonic() < deadline:
-                if self.last_refresh and self.last_refresh != before:
-                    break
-                if self._refresh_done.wait(0.25) and self.last_error:
-                    break
+        with self.store._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("INSERT INTO state(key,value) VALUES('collector.request','1') "
+                         "ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1")
+            ticket = int(conn.execute("SELECT value FROM state WHERE key='collector.request'").fetchone()[0])
+        self._wake_collector()
+        deadline = time.monotonic() + max(0, min(wait_seconds, 30))
+        while time.monotonic() < deadline:
+            if int(self.store.get_state("collector.completed", "0")) >= ticket:
+                break
+            time.sleep(min(0.1, max(0, deadline - time.monotonic())))
         return self.status()
 
     def status(self) -> dict[str, Any]:
@@ -888,10 +956,23 @@ class UsageMonitor:
 
         stored_refresh = self.store.get_state("collector.last_refresh")
         stored_error = self.store.get_state("collector.last_error")
+        mode = self.store.get_state("collector.mode")
+        # Opening the FIFO requires a live reader. This rejects persisted mode after a crash.
+        if mode:
+            try:
+                fd = os.open(self._wake_path, os.O_WRONLY | os.O_NONBLOCK)
+            except OSError:
+                mode = None
+            else:
+                os.close(fd)
+                try:
+                    os.kill(int(self.store.get_state("collector.bridge") or "0"), 0)
+                except (OSError, ValueError):
+                    mode = None
         return {
             "running": bool(self._thread and self._thread.is_alive()),
-            "connected": bool(self.client and self.client.mode and self.client.process and self.client.process.poll() is None),
-            "connectionMode": self.client.mode if self.client else None,
+            "connected": bool(mode),
+            "connectionMode": mode or None,
             "pollIntervalSeconds": self.poll_interval,
             "lastRefresh": self.last_refresh or (int(stored_refresh) if stored_refresh else None),
             "lastError": self.last_error or stored_error or None,
@@ -916,6 +997,7 @@ class UsageMonitor:
 
     def close(self) -> None:
         self._stop.set()
-        self._refresh.set()
+        if self._wake_fd is not None:
+            self._wake_collector()
         if self.client:
             self.client.close()

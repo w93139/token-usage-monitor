@@ -53,7 +53,7 @@ struct ContextUsageCard: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if let read = monitor.contextReadAt {
-                Text("本地检查 · \(read.formatted(date: .omitted, time: .standard))")
+                Text("本地读取 · \(read.formatted(date: .omitted, time: .standard))")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             Text("按本地任务更新时间跟随，不代表 Codex 前台任务。这里是最近上报的上下文快照，压缩或继续执行后可能变化。")

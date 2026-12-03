@@ -80,6 +80,14 @@ final class MonitorStore: ObservableObject {
     private let receiverWorker = DispatchQueue(label: "token-monitor.api-receiver", qos: .utility)
     private let receiverKey = DispatchSpecificKey<Bool>()
     private let apiPort: Int
+    private let taskDatabase = TaskDatabase()
+    private var rolloutPaths: [String: String] = [:]
+    private var lastContextStamp: FileStamp?
+    private var usageDetailPanels = Set<DetailPanel>()
+    private var historyVisible = false  // worker queue
+    private var lastHistoryRead = Date.distantPast
+    private var taskPollInFlight = false
+    private var manualTaskPending = false
     private var contextReadPending = false
     private let workerKey = DispatchSpecificKey<Bool>()
     private var timer: DispatchSourceTimer?
@@ -290,9 +298,11 @@ final class MonitorStore: ObservableObject {
         } else {
             guard visiblePanels.remove(panel) != nil else { return }
         }
+        updateHistoryDemand()
         if wasEmpty != visiblePanels.isEmpty {
             detailGeneration += 1
             contextReadPending = false
+            lastContextStamp = nil
             _ = contextSelection.beginRead()
             contextSnapshot = nil
             contextReadAt = nil
@@ -319,7 +329,7 @@ final class MonitorStore: ObservableObject {
         taskTimer = nil
         updateAPIReadDemand()
         guard !stopped, !visiblePanels.isEmpty || menuAPIProvider != nil else { return }
-        refreshLocalUsage()
+        refreshLocalUsage(force: true)
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 5, repeating: 5, leeway: .milliseconds(250))
         timer.setEventHandler { [weak self] in self?.refreshLocalUsage() }
@@ -327,13 +337,27 @@ final class MonitorStore: ObservableObject {
         timer.resume()
     }
 
-    private func refreshLocalUsage() {
+    private func refreshLocalUsage(force: Bool = false) {
         guard !stopped else { return }
         if !visiblePanels.isEmpty {
-            refreshTasks()
+            refreshTasks(force: force)
             return
         }
         refreshAPIUsage()
+    }
+
+    func setUsageDetails(_ panel: DetailPanel, expanded: Bool) {
+        if expanded { usageDetailPanels.insert(panel) } else { usageDetailPanels.remove(panel) }
+        updateHistoryDemand()
+    }
+
+    private func updateHistoryDemand() {
+        let visible = !visiblePanels.isDisjoint(with: usageDetailPanels)
+        worker.async { [weak self] in
+            guard let self, self.historyVisible != visible else { return }
+            self.historyVisible = visible
+            if visible { self.collect(refreshHistory: true) }
+        }
     }
 
     func setAPIDetails(_ panel: DetailPanel, expanded: Bool) {
@@ -504,7 +528,7 @@ final class MonitorStore: ObservableObject {
         return false
     }
 
-    private func collect(forceReconnect: Bool = false) {
+    private func collect(forceReconnect: Bool = false, refreshHistory: Bool = false) {
         guard !stopped else { return }
         do {
             if forceReconnect { client?.close(); client = nil }
@@ -525,7 +549,12 @@ final class MonitorStore: ObservableObject {
             var usageError: Error?
             var limitsError: Error?
             do { limits = try client.request(method: "account/rateLimits/read", timeout: 20) } catch { limitsError = error }
-            do { usage = try client.request(method: "account/usage/read", timeout: 20) } catch { usageError = error }
+            if historyVisible && (refreshHistory || forceReconnect || Date().timeIntervalSince(lastHistoryRead) >= 300) {
+                do {
+                    usage = try client.request(method: "account/usage/read", timeout: 20)
+                    lastHistoryRead = Date()
+                } catch { usageError = error }
+            }
 
             let validQuota = !QuotaRefreshPolicy.windows(from: limits).isEmpty
             if !validQuota && limitsError == nil { limitsError = MonitorError.invalidResponse }
@@ -583,16 +612,22 @@ final class MonitorStore: ObservableObject {
         return "暂时无法连接 Codex 用量服务，应用会自动重试。"
     }
 
-    func refreshTasks() {
-        guard !stopped, !visiblePanels.isEmpty, !isRefreshingTasks else { return }
+    func refreshTasks(force: Bool = true) {
+        guard !stopped, !visiblePanels.isEmpty else { return }
+        if taskPollInFlight {
+            if force { manualTaskPending = true }
+            return
+        }
+        taskPollInFlight = true
         let generation = detailGeneration
-        isRefreshingTasks = true
+        if force { isRefreshingTasks = true }
         refreshAPIUsage()
         taskWorker.async { [weak self] in
             guard let self else { return }
-            let tasks = Result { try self.readTaskRecords() }
+            let tasks = Result { try self.taskDatabase.read(self.taskDatabaseURL().path, force: force) }
             DispatchQueue.main.async {
-                self.isRefreshingTasks = false
+                self.taskPollInFlight = false
+                if self.isRefreshingTasks { self.isRefreshingTasks = false }
                 guard !self.stopped, !self.visiblePanels.isEmpty else { return }
                 guard self.detailGeneration == generation else {
                     self.refreshTasks()
@@ -600,8 +635,11 @@ final class MonitorStore: ObservableObject {
                 }
                 switch tasks {
                 case .success(let rows):
+                    if let rows {
+                        self.rolloutPaths = rows.paths
+                    }
                     let previousID = self.selectedContextTask?.id
-                    let records = ContextTaskSelection.normalized(rows)
+                    let records = rows.map { ContextTaskSelection.normalized($0.tasks) } ?? self.taskRecords
                     if records != self.taskRecords {
                         self.taskRecords = records
                         self.persistTaskRecords(records)
@@ -612,12 +650,16 @@ final class MonitorStore: ObservableObject {
                         self.contextReadAt = nil
                         _ = self.contextSelection.beginRead() // Invalidate any previous task's in-flight result.
                     }
-                    self.tasksReadAt = Date()
-                    self.taskReadError = nil
+                    if rows != nil || force { self.tasksReadAt = Date() }
+                    if self.taskReadError != nil { self.taskReadError = nil }
                 case .failure:
                     self.taskReadError = "读取失败，保留上次任务数据"
                 }
-                self.refreshContext()
+                self.refreshContext(force: force)
+                if self.manualTaskPending {
+                    self.manualTaskPending = false
+                    self.refreshTasks()
+                }
             }
         }
     }
@@ -634,12 +676,14 @@ final class MonitorStore: ObservableObject {
         SubscriptionPreferences(defaults: defaults).saveAnchor(subscriptionAnchor)
     }
 
-    func refreshContext() {
+    func refreshContext(force: Bool = true) {
         guard !stopped, !visiblePanels.isEmpty else { return }
         guard let task = selectedContextTask else {
             contextSnapshot = nil
             return
         }
+        let stamp = rolloutPaths[task.id].flatMap(FileStamp.init)
+        if !force, let stamp, stamp == lastContextStamp, contextSnapshot?.threadId == task.id { return }
         // Coalesce rapid switches into one follow-up read, never a queue of old selections.
         guard !isRefreshingContext else { contextReadPending = true; return }
         isRefreshingContext = true
@@ -652,6 +696,7 @@ final class MonitorStore: ObservableObject {
                 self.isRefreshingContext = false
                 guard !self.stopped else { return }
                 if self.contextSelection.accepts(request, threadID: task.id, records: self.taskRecords) {
+                    self.lastContextStamp = ["read_failed", "database_unavailable", "rollout_unavailable"].contains(value?.error ?? "") ? nil : stamp
                     self.contextSnapshot = value
                     self.contextReadAt = Date()
                 }
@@ -822,7 +867,7 @@ final class MonitorStore: ObservableObject {
         }
     }
 
-    private func readTaskRecords() throws -> [TaskUsageRecord] {
+    private func taskDatabaseURL() throws -> URL {
         let environment = ProcessInfo.processInfo.environment
         let homePath = environment["CODEX_HOME"] ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex").path
         let codexDirectory = URL(fileURLWithPath: (homePath as NSString).expandingTildeInPath)
@@ -839,28 +884,7 @@ final class MonitorStore: ObservableObject {
         databaseURL = newest
         }
 
-        let query = TaskUsageRecord.historyQuery
-        let data = try Self.runLocalProcess(executable: "/usr/bin/sqlite3", arguments: ["-readonly", "-json", databaseURL.path, query])
-        guard !data.isEmpty else { return [] }
-        guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            throw MonitorError.invalidResponse
-        }
-        return rows.compactMap { row in
-            guard let id = row.string("id"),
-                  let title = row.string("title"),
-                  let tokens = row.integer("tokens"),
-                  let createdAt = row.integer("createdAt"),
-                  let updatedAt = row.integer("updatedAt") else { return nil }
-            return TaskUsageRecord(
-                id: id,
-                title: title,
-                tokens: tokens,
-                createdAt: Date(timeIntervalSince1970: TimeInterval(createdAt)),
-                updatedAt: Date(timeIntervalSince1970: TimeInterval(updatedAt)),
-                model: row.string("model"),
-                archived: (row.integer("archived") ?? 0) != 0
-            )
-        }
+        return databaseURL
     }
 
     private func persistTaskRecords(_ records: [TaskUsageRecord]) {

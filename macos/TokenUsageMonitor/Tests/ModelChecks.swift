@@ -51,7 +51,7 @@ struct ModelChecks {
         INSERT INTO threads VALUES('abcdefgh-private',NULL,'PRIVATE PROMPT BODY',120,1,2,'model',0,'user',NULL);
         INSERT INTO threads VALUES('named-task','实际任务名','ANOTHER PRIVATE BODY',200,1,3,'model',0,'user',NULL);
         """)
-        let records = try sqlite(TaskUsageRecord.historyQuery)
+        let records = try sqlite(TaskUsageRecord.historyQuery())
         let rendered = String(decoding: records, as: UTF8.self)
         require(!rendered.contains("PRIVATE"), "Never read raw title as task name")
         require(rendered.contains("实际任务名") && rendered.contains("未命名任务 abcdefgh"), "Preserve explicit names and stable fallback")

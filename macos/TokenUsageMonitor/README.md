@@ -2,7 +2,9 @@
 
 Native macOS 13+ menu-bar companion for the Token Usage Monitor Codex plugin.
 
-## Version 1.7.8
+## Version 1.7.9
+
+The quota ring icon appears in Finder and the monitor panel. Visible panels check for committed task and rollout changes every five seconds. Expanding usage details fetches history immediately and refreshes it every five minutes while visible.
 
 Right-click or Control-click the menu-bar percentage to quit directly. A primary click toggles the monitor popover.
 
